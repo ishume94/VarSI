@@ -63,20 +63,27 @@ except Exception:
     threadpool_limits = None
 
 import hamiltonians_varsi as hv
+from gflow_vqe.overlapping_helpers import OverlappingAuxiliary, OverlappingGroups
 from gflow_vqe.utils import get_variance_wavefunction
 from VarSI import (
     build_covariance_dictionary,
+    group_variance,
     iterative_coefficient_splitting_from_groups,
     make_result,
     measurable_terms,
     normalize_groups,
     refine_sorted_insertion_groups,
+    single_term_variance,
     timed_call,
     timed_optional_call,
     validate_compatible_groups,
     variance_sorted_insertion_grouping,
     variance_sorted_insertion_grouping_ordered,
 )
+
+
+HF_LABEL = "HF(Tequila)"
+HF_ONE_SHOT_COST = 1e-6  # epsilon^2 M for M = 1 at epsilon = 1e-3
 
 
 METHOD_COLUMNS = [
@@ -557,6 +564,8 @@ def build_fci_reference(built, args):
 
 
 def build_gflow_reference(method, built):
+    if method == "HF":
+        return build_hf_reference(built)
     if built.tequila_mol is None:
         raise RuntimeError("Built Hamiltonian does not carry a Tequila molecule reference.")
     sparse_hamiltonian = get_sparse_operator(built.qubit_operator, n_qubits=built.n_qubits)
@@ -568,7 +577,6 @@ def build_gflow_reference(method, built):
     )
     labels = {
         "FCI": "FCI",
-        "HF": "HF(Tequila)",
         "CISD": "CISD(Tequila/PySCF)",
     }
     return AllElectronReference(
@@ -582,7 +590,18 @@ def build_gflow_reference(method, built):
 
 
 def build_hf_reference(built):
-    return build_gflow_reference("HF", built)
+    if built.tequila_mol is None:
+        raise RuntimeError("Built Hamiltonian does not carry a Tequila molecule reference.")
+    occupations = built.tequila_mol._reference_state()
+    if len(occupations) != built.n_qubits or sum(occupations) != built.n_electrons:
+        raise ValueError("HF occupations do not match the active qubit and electron counts.")
+
+    # Encode the determinant first. OpenFermion and Tequila arrays use qubit 0 as the MSB.
+    index = occupation_to_index(encode_occupation(occupations, built.spec.mapping))
+    wfn = np.zeros(1 << built.n_qubits, dtype=complex)
+    wfn[index] = 1.0
+    energy = qubit_expectation_sparse_state(built.qubit_operator, {index: 1.0}, built.n_qubits)
+    return AllElectronReference("HF", HF_LABEL, energy, wfn, [], n_qubits=built.n_qubits)
 
 
 def build_cisd_reference(built, args):
@@ -641,12 +660,47 @@ def build_reference_with_fallback(primary, built, args, *fallbacks):
     raise RuntimeError("All reference wavefunction attempts failed: {}".format("; ".join(failures)))
 
 
+def hf_measurement_allocation(groups, cov_dict):
+    """Return HF cost and normalized shot fractions, including one shot per zero-variance group."""
+    variances = np.array([group_variance(group, cov_dict) for group in groups])
+    # Cancellation in c^T C c can leave a positive roundoff residual. Scale the
+    # tolerance by fluctuating terms only, so small isolated variances survive.
+    scales = np.array([
+        sum(math.sqrt(single_term_variance(term, cov_dict)) for term in group)
+        for group in groups
+    ])
+    zero = variances <= np.finfo(float).eps * scales**2
+    variances[zero] = 0.0
+    sigmas = np.sqrt(variances)
+    # With S = sum(sigma), each positive-variance group contributes sigma * S to epsilon^2 M.
+    contributions = sigmas * sigmas.sum()
+    contributions[zero] = HF_ONE_SHOT_COST
+    cost = float(contributions.sum())
+    if not math.isfinite(cost) or cost <= 0.0:
+        raise ValueError("Invalid HF measurement cost: {}".format(cost))
+    return cost, contributions / cost, int(np.count_nonzero(zero))
+
+
+def hf_ics_from_groups(initial_groups, cov_dict, condition):
+    """Use GFlow's ICS coefficient updates with a nonzero HF allocation at every step."""
+    overlap = OverlappingGroups.init_from_groups(initial_groups, condition=condition)
+    groups = overlap.no_groups
+    for _ in range(OverlappingAuxiliary(cov_dict).n_iter):
+        _, ratios, _ = hf_measurement_allocation(groups, cov_dict)
+        coeff = overlap.optimize_pauli_coefficients(cov_dict, ratios)
+        groups = overlap.overlapping_groups_from_coeff(coeff)
+    _, ratios, _ = hf_measurement_allocation(groups, cov_dict)
+    return [BinaryHamiltonian(group) for group in groups], ratios
+
+
 def run_varsi_pipeline(terms, cov_dict, report_cov_or_wfn, cov_label, report_label, args):
     failed_methods = []
+    use_hf = cov_label == HF_LABEL
+    ics = hf_ics_from_groups if use_hf else iterative_coefficient_splitting_from_groups
 
     def run_ics(label, initial_groups):
         output, runtime, error = timed_optional_call(
-            iterative_coefficient_splitting_from_groups,
+            ics,
             initial_groups,
             cov_dict,
             condition=args.condition,
@@ -715,19 +769,26 @@ def run_varsi_pipeline(terms, cov_dict, report_cov_or_wfn, cov_label, report_lab
     results = []
 
     def add_result(label, groups, runtime, sample_ratios=None, extra=None):
-        results.append(
-            make_result(
-                label,
-                groups,
-                cov_dict,
-                report_cov_or_wfn,
-                cov_label,
-                condition=args.condition,
-                sample_ratios=sample_ratios,
-                runtime=runtime,
-                extra=extra,
-            )
+        result = make_result(
+            label,
+            groups,
+            cov_dict,
+            report_cov_or_wfn,
+            cov_label,
+            condition=args.condition,
+            sample_ratios=sample_ratios,
+            runtime=runtime,
+            extra=extra,
         )
+        if use_hf:
+            cost, ratios, n_zero = hf_measurement_allocation(result["groups"], cov_dict)
+            result["eps_sq_m_wfn"] = cost
+            result["sample_ratios"] = ratios
+            if report_label == HF_LABEL:
+                result["eps_sq_m_fci"] = cost
+            note = "HF zero-variance groups={} (one shot each, eps^2 M={:g} per group)".format(n_zero, HF_ONE_SHOT_COST)
+            result["extra"] = "{} | {}".format(extra, note) if extra else note
+        results.append(result)
 
     add_result("Sorted insertion baseline", si_groups, si_time)
     if si_ics_groups is not None:
