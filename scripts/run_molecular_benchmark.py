@@ -5,6 +5,9 @@ Use --molecule-filter H4 --geometry-filter linear_R1 --limit 2 for a small examp
 Each model shares a Tequila/PySCF build and three states across JW and BK.
 The BK terms preserve the JW insertion order. SI is timed on every run and its
 ordered groups are checked against the FCI run for the same mapping.
+For FCI and CISD, seed groups with zero optimization variance stay fixed
+during ICS. Every group is retained when evaluating the final FCI cost.
+HF uses the all-electron driver's one-shot safeguard.
 
 The ten method columns are FCI-reported epsilon^2 M. Filter status=ok and
 ground_state_is_singlet=True to select complete singlet results. The FCI
@@ -388,15 +391,48 @@ def base_methods(row, args, terms, cov):
         fast.clean_real, fast.clean_variance = original_real, original_variance
 
 
-def hf_ics_methods(bases, binary, pauli, cov, ics_cov, condition):
-    """The all-electron HF helper gives each zero-variance group one shot."""
+def split_fluctuating_groups(initial, ics_cov, condition):
+    """Keep deterministic FCI/CISD fragments out of the inverse-shot ICS equations."""
+    if not initial:
+        raise ValueError("ICS requires at least one seed group")
+    active = []
+    for i, group in enumerate(initial):
+        # Recompute from the seed coefficients, not the incremental refinement
+        # cache. A cancellation can leave a positive residual at roundoff scale.
+        scale = sum(math.sqrt(runner.single_term_variance(t, ics_cov)) for t in group)
+        variance = runner.group_variance(group, ics_cov)
+        if not math.isfinite(variance) or not math.isfinite(scale):
+            raise ValueError(f"Non-finite variance in ICS seed group {i}")
+        if variance > np.finfo(float).eps * scale**2:
+            active.append(i)
+
+    if not active:
+        # All allocations have the same zero cost. Keep the Hamiltonian intact.
+        return initial, np.full(len(initial), 1.0 / len(initial))
+    split, weights = fast.iterative_coefficient_splitting_from_groups(
+        [initial[i] for i in active], ics_cov, condition=condition)
+    if len(split) != len(active) or len(weights) != len(active):
+        raise ValueError("ICS changed the number of active groups")
+    groups = list(initial)
+    ratios = np.zeros(len(initial))
+    for i, group, weight in zip(active, split, weights):
+        groups[i] = group
+        ratios[i] = weight
+    return groups, ratios
+
+
+def ics_methods(bases, binary, pauli, cov, ics_cov, condition, *, hf):
+    """Split the coefficients, then validate the full groups including fixed terms."""
     results, failures = list(bases), []
     for base in bases:
         method = base.method + "-ICS"
         initial = fast.pauli_groups_to_binary_groups(base.groups, binary)
         start = time.perf_counter()
         try:
-            output, ratios = runner.hf_ics_from_groups(initial, ics_cov, condition)
+            if hf:
+                output, ratios = runner.hf_ics_from_groups(initial, ics_cov, condition)
+            else:
+                output, ratios = split_fluctuating_groups(initial, ics_cov, condition)
             seconds = time.perf_counter() - start
             groups = fast.binary_groups_to_pauli_groups(output, pauli)
             fast.validate_ics_groups(groups, pauli, condition)
@@ -415,10 +451,8 @@ def run_methods(row, args, hamiltonian, terms, cov, fci_cov, si_seed):
     start = time.perf_counter()
     binary, pauli, ics_cov = fast.build_ics_bridge(hamiltonian, terms, cov)
     row["ics_bridge_runtime_s"] = time.perf_counter() - start
-    if row["cov_wfn"] == "HF":
-        results, failures = hf_ics_methods(bases, binary, pauli, cov, ics_cov, args.condition)
-    else:
-        results, failures = fast.run_ics_methods(bases, binary, pauli, cov, ics_cov, args.condition)
+    results, failures = ics_methods(bases, binary, pauli, cov, ics_cov, args.condition,
+                                    hf=row["cov_wfn"] == "HF")
     parents = {"VarSI-R": "SI", "VarSI-OR": "VarSI-O"}
     stages = {result.method: result.runtime_s for result in results}
     stages.update({failure["method"]: failure["runtime_s"] for failure in failures})
