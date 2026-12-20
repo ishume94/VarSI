@@ -38,7 +38,7 @@ python -m pip install threadpoolctl
 
 `threadpoolctl` enables the batch runners' BLAS/OpenMP thread limits during covariance calculations.
 
-Run the commands below from the repository root, where `VarSI.py` and `hamiltonians_varsi.py` are located; keep both batch runners under `scripts/`. If copying the runners elsewhere, place both runners, `VarSI.py`, and `hamiltonians_varsi.py` in the same folder. `VarSI_loaded.py` also needs `VarSI.py` alongside it.
+Run the commands below from the VarSI repository root. Keep the repository layout intact so the runners in `scripts/` can import the shared modules.
 
 ## Examples
 
@@ -93,31 +93,37 @@ The runner uses all available processors by default, constructs the groupings wi
 
 ## Reproducing the all-electron and frozen-core results
 
-Use [scripts/run_varsi_all_electron.py](scripts/run_varsi_all_electron.py) to reproduce the molecular benchmark tables in the supplementary material. This runner calculates results for both all-electron and frozen-core Hamiltonians:
+Use [scripts/run_molecular_benchmark.py](scripts/run_molecular_benchmark.py) to reproduce **Tables III–V of the supplementary material**. By default, the driver runs only the models in those tables, with both Jordan–Wigner (JW) and Bravyi–Kitaev (BK) mappings and up to 100 refinement sweeps under full commutativity.
 
 ```bash
-python -u scripts/run_varsi_all_electron.py --type standard --wfn FCI \
-    --condition fc --max-sweeps 100 --cov-workers 48 \
-    --output-csv all_electron_varsi_results/varsi_all_electron_standard_FCI_fc_sweeps100.csv \
-    > varsi_all_electron_standard_FCI_fc_sweeps100.out 2>&1
+python -u scripts/run_molecular_benchmark.py
 ```
 
-Use `--wfn CISD` for CISD covariances. `--condition fc` selects fully commuting groups; change it to `qwc` for qubit-wise commuting groups. Update the CSV and `.out` names to match each choice. FCI reporting and both JW/BK mappings are defaults.
+The driver builds each STO-3G model once and checks that the SI partition agrees across covariance references within each mapping. It solves for the FCI ground state at fixed electron number and zero spin projection. All reported costs use FCI variances and optimal shot allocation. Across independent runs, small numerical differences can change the order of nearly tied greedy insertions and the resulting costs.
 
-Match the published rows by basis, molecule, geometry, mapping, charge, and `frozen_core` (`False` for all-electron, `True` for frozen-core). The built-in linear hydrogen chains use all-electron Hamiltonians only.
+Table III covers 37 models. Tables IV and V use the 28 neutral singlet models, excluding the ions, both NH models and frozen-core B2. The driver selects these subsets automatically and writes three CSVs in `molecular_benchmark_results/`.
+
+| SM table | Optimization covariances | CSV | Expected rows |
+| --- | --- | --- | ---: |
+| III | FCI | `varsi_all_electron_standard_FCI_fc_sweeps100.csv` | 74 |
+| IV | CISD | `varsi_all_electron_standard_CISD_fc_sweeps100.csv` | 56 |
+| V | Restricted Hartree–Fock (RHF) | `varsi_all_electron_standard_HF_fc_sweeps100.csv` | 56 |
+
+Check `status=ok` for complete results and use `entry_id` to match rows across files. For Table III, `report_particle_number` gives the active electron count and `ground_state_s2` gives the expectation value of total spin squared.
+
+Rerunning the same command skips complete models and retries incomplete models for their applicable references. Existing CSV rows are preserved, so use a fresh `--output-dir` if an earlier run included systems outside the paper.
 
 ## Main options
 
 | Option | Purpose |
 | --- | --- |
-| `--wfn` | Covariance state: `FCI`, `HF`, or `CISD`; batch runners also accept `CCSD`. |
-| `--report-wfn FCI` | Evaluate final costs with FCI; `SAME` uses the covariance state. Available in batch and loaded runners. |
+| `--wfn` | Select `FCI`, `CISD` or `HF` in single-reference runners. `run_varsi_main.py` also accepts `CCSD`. The molecular benchmark selects the references automatically. |
+| `--report-wfn FCI` | Evaluate final costs with FCI. Runners that accept `SAME` can also report with the optimization state. The molecular benchmark always reports with FCI. |
 | `--condition fc` | Fully commuting groups (default); `qwc` selects qubit-wise commutativity. |
 | `--max-sweeps N` | Refinement sweeps; default `100`. |
 | `--mappings JW BK` | Batch mappings; loaded versions use `--tf both`, `jw`, or `bk`. |
-| `--cov-workers N` | Number of covariance worker processes. |
-| `--output-csv FILE` | Batch results file. |
+| `--cov-workers N` | Set the number of covariance workers or, for blocked calculations, BLAS threads. |
+| `--output-csv FILE` | Results file for the main-table runners. |
+| `--output-dir DIR` | Directory for the three molecular benchmark CSVs. |
 
-The all-electron runner additionally requires `--type`; use `standard` for the molecular results above. Each script's `--help` lists further options.
-
-Batch runners save CSVs and print results; loaded versions print results only. Use distinct output files when changing settings, since completed CSV entries are skipped. Check the recorded reference states and failed methods before comparing results. All inputs needed for these two workflows are included; no additional Hamiltonian dataset is required.
+Each script's `--help` lists further options. Use a separate output file or directory when changing settings. Check the recorded reference states and failed methods before comparing results. The repository includes all Hamiltonian inputs needed for these two workflows.

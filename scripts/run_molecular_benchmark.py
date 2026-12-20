@@ -1,18 +1,20 @@
-"""Run standard FastVarSI with FCI, CISD and HF optimization and fixed-N FCI reporting.
+"""Run FastVarSI for the molecular models in supplementary Tables III–V.
 
 Run from the repository root with python -u scripts/run_molecular_benchmark.py.
-Use --molecule-filter H4 --geometry-filter linear_R1 --limit 2 for a small example.
-Each model shares a Tequila/PySCF build and three states across JW and BK.
+Use --molecule-filter H4 --geometry-filter linear_R0.5 for a small example.
+Table III uses FCI covariances for 37 models. Tables IV and V use CISD and
+restricted HF covariances for the 28 neutral singlet models. Each model shares
+one Tequila/PySCF build and its reference states across JW and BK.
 The BK terms preserve the JW insertion order. SI is timed on every run and its
 ordered groups are checked against the FCI run for the same mapping.
 For FCI and CISD, seed groups with zero optimization variance stay fixed
 during ICS. Every group is retained when evaluating the final FCI cost.
 HF uses the all-electron driver's one-shot safeguard.
 
-The ten method columns are FCI-reported epsilon^2 M. Filter status=ok and
-ground_state_is_singlet=True to select complete singlet results. The FCI
-residual refers to the projected Hamiltonian. max_sector_coupling records the
-largest individual matrix element connecting that sector to its complement.
+The ten method columns are FCI-reported epsilon^2 M. Check status=ok for
+complete results. The FCI residual refers to the projected Hamiltonian.
+max_sector_coupling records the largest individual matrix element connecting
+that sector to its complement.
 
 For each method, _stage_s times the last grouping, refinement or ICS step.
 _runtime_s also includes the seed stages needed to run that method alone.
@@ -62,6 +64,10 @@ import hamiltonians_varsi as hv
 
 
 REFERENCES = ("FCI", "CISD", "HF")
+# Supplementary Table III includes both core settings for the first set of molecules.
+PAPER_BOTH_CORE_SETTINGS = {"BH", "BeH", "BeH2", "CH", "H2O", "HF", "LiH", "NH", "NH3", "OH"}
+PAPER_FROZEN_ONLY = {"B2", "Be2", "C2", "Li2", "N2"}
+PAPER_CHAIN_GEOMETRIES = {"linear_R0.5", "linear_R1", "linear_R1.5", "linear_R2"}
 METHODS = runner.METHOD_COLUMNS
 FIELDS = runner.FIELDNAMES[:-len(METHODS)] + [
     "run_id", "max_sweeps", "allow_new_groups", "ordered_consider_new_groups",
@@ -95,7 +101,7 @@ def parse_args(argv=None):
     parser.add_argument("--molecule-filter-contains")
     parser.add_argument("--geometry-filter")
     parser.add_argument("--basis-filter")
-    parser.add_argument("--limit", type=int, help="Limit the number of Hamiltonian–mapping entries.")
+    parser.add_argument("--limit", type=int, help="Limit the number of paper entries, counting each mapping separately.")
     parser.add_argument("--max-terms", type=int)
     parser.add_argument("--fci-max-qubits", type=int, default=20,
                         help="Record a failure above this size. Never substitute an approximate state.")
@@ -113,6 +119,31 @@ def parse_args(argv=None):
     if args.serial_cov_dict:
         args.cov_workers = args.cov_blas_threads = 1
     return args
+
+
+def paper_specs(args):
+    """Apply the entry limit after selecting the paper's STO-3G models."""
+    filters = argparse.Namespace(**vars(args))
+    filters.limit = None
+    selected = []
+    for spec in runner.discover_specs(filters):
+        if spec.basis_label != "sto-3g":
+            continue
+        if spec.molecule in PAPER_BOTH_CORE_SETTINGS:
+            selected.append(spec)
+        elif spec.frozen_core and spec.molecule in PAPER_FROZEN_ONLY:
+            selected.append(spec)
+        elif (spec.molecule in {"H4", "H6", "H8"} and not spec.frozen_core
+              and spec.geometry_label in PAPER_CHAIN_GEOMETRIES):
+            selected.append(spec)
+    return selected[:args.limit]
+
+
+def paper_references(spec):
+    """Tables IV and V exclude ions, triplet NH and quintet frozen-core B2."""
+    if spec.charge != 0 or spec.molecule in {"NH", "B2"}:
+        return ("FCI",)
+    return REFERENCES
 
 
 @dataclass
@@ -493,7 +524,7 @@ def new_rows(spec, args, run_id):
                      condition=args.condition, max_sweeps=args.max_sweeps, cov_wfn=method,
                      report_wfn="FCI", allow_new_groups=args.allow_new_groups,
                      ordered_consider_new_groups=args.ordered_consider_new_groups)
-        for method in REFERENCES
+        for method in paper_references(spec)
     }
 
 
@@ -580,6 +611,8 @@ def run_model(specs, args):
         for row in rows:
             row.update(fci_residual=residual, max_sector_coupling=coupling)
         for name, builder in (("CISD", cisd_reference), ("HF", hf_reference)):
+            if name not in output[specs[0].entry_id]:
+                continue
             try:
                 (energy, state), elapsed = runner.timed_call(builder, built, sector)
                 references[name] = (energy, state, elapsed)
@@ -638,7 +671,7 @@ def save_csv(path, rows):
 
 
 def recorded(specs, data, skip_failed):
-    rows = [table.get(spec.entry_id) for spec in specs for table in data.values()]
+    rows = [data[name].get(spec.entry_id) for spec in specs for name in paper_references(spec)]
     if not all(rows) or len({r["run_id"] for r in rows}) != 1:
         return False
     return all((skip_failed and r["status"] in ("failed", "partial")) or
@@ -654,10 +687,11 @@ def main(argv=None):
     ) for name in REFERENCES}
     data = {name: read_csv(path, name, args) for name, path in paths.items()}
     models = defaultdict(list)
-    for spec in runner.discover_specs(args):
+    selected_specs = paper_specs(args)
+    for spec in selected_specs:
         models[replace(spec, mapping="JW")].append(spec)
     if not models:
-        raise SystemExit("No standard entries match the filters.")
+        raise SystemExit("No molecular benchmark entries from supplementary Table III match the filters.")
     for name, path in paths.items():
         print(f"{name} results: {path}", flush=True)
     print(f"Selected {len(models)} models, {sum(map(len, models.values()))} mapped entries.", flush=True)
@@ -691,7 +725,7 @@ def main(argv=None):
             if args.strict:
                 raise RuntimeError(incomplete[0])
     for name, table in data.items():
-        selected = [table[s.entry_id] for specs in models.values() for s in specs]
+        selected = [table[s.entry_id] for s in selected_specs if name in paper_references(s)]
         complete = sum(row["status"] == "ok" for row in selected)
         print(f"{name} complete: {complete}/{len(selected)}", flush=True)
 
